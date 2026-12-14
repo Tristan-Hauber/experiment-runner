@@ -1,0 +1,14 @@
+# Private by default: this folder also holds evidence and notes about private
+# projects. Nothing at the top level is tracked unless it is listed here.
+/*
+!/.gitignore
+!/*.py
+!/AGENTS.md
+!/CLAUDE.md
+!/SPECIFICATION.md
+!/configs/
+!/prompts/
+!/tests/
+
+__pycache__/
+.DS_Store

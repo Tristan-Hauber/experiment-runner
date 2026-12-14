@@ -1,0 +1,4 @@
+adapter = "codex"
+sandbox = "workspace-write"
+
+extra_instruction_files = []

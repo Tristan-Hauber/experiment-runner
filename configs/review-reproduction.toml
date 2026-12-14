@@ -1,0 +1,6 @@
+adapter = "codex"
+sandbox = "workspace-write"
+
+extra_instruction_files = [
+    "prompts/reproduction.md"
+]
