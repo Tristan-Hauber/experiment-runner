@@ -1,0 +1,192 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from runner import execute_review
+
+
+class RunFilesTests(unittest.TestCase):
+    """Files a run leaves in its checkout must outlive the checkout."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name).resolve() / "repo"
+        self.repo.mkdir()
+        self.evidence = Path(temp.name).resolve() / "evidence"
+        self.git("init", "-q")
+        self.git("config", "user.name", "Test User")
+        self.git("config", "user.email", "test@example.invalid")
+        (self.repo / "kept.txt").write_text("before\n")
+        (self.repo / "deleted.txt").write_text("delete me\n")
+        (self.repo / ".gitignore").write_text("build/\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "Initial commit")
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", "-C", str(cwd or self.repo), *args],
+                              capture_output=True, text=True, check=True).stdout
+
+    def review(self, script, **options):
+        """Run a fake reviewer; return its result and the saved review record."""
+        setup = "import os, subprocess, sys\nfrom pathlib import Path\n"
+        result = execute_review(self.repo, "review-control",
+                                [sys.executable, "-c", setup + script],
+                                self.evidence, options.pop("artifacts", []), **options)
+        return result, json.loads((self.evidence / "review.json").read_text())
+
+    def test_new_files_survive_cleanup(self):
+        for uncommitted in (False, True):
+            with self.subTest(uncommitted=uncommitted):
+                self.evidence = self.evidence.with_name(f"evidence-{uncommitted}")
+                if uncommitted:
+                    (self.repo / "mine.txt").write_text("already there\n")
+                _, review = self.review(
+                    "Path('repro dir').mkdir()\n"
+                    "Path('repro dir/tést.py').write_text('fails\\n')\n",
+                    include_uncommitted=uncommitted)
+                # The caller's own uncommitted file is input, not output.
+                self.assertEqual(review["run_files"]["files"], ["run-files/repro dir/tést.py"])
+                self.assertEqual(review["run_files"]["status"], "captured")
+                self.assertEqual((self.evidence / "run-files/repro dir/tést.py").read_text(), "fails\n")
+
+    def test_edits_and_deletions_are_saved_as_an_applicable_patch(self):
+        _, review = self.review("Path('kept.txt').write_text('after\\n')\nPath('deleted.txt').unlink()\n")
+        self.assertEqual(review["run_files"]["patch"], "run-files.patch")
+        self.git("apply", str(self.evidence / "run-files.patch"))
+        self.assertEqual((self.repo / "kept.txt").read_text(), "after\n")
+        self.assertFalse((self.repo / "deleted.txt").exists())
+
+    def test_files_the_run_staged_or_committed_are_still_new(self):
+        _, review = self.review(
+            "Path('staged.txt').write_text('s')\nPath('committed.txt').write_text('c')\n"
+            "git = lambda *a: subprocess.run(['git', *a], check=True, capture_output=True)\n"
+            "git('add', 'committed.txt'); git('commit', '-m', 'x'); git('add', 'staged.txt')\n")
+        self.assertEqual(sorted(review["run_files"]["files"]),
+                         ["run-files/committed.txt", "run-files/staged.txt"])
+
+    def test_source_repository_is_unchanged(self):
+        before = self.git("count-objects", "-v"), self.git("ls-files", "--stage")
+        self.review("Path('new.txt').write_text('x')\nPath('kept.txt').write_text('y')\n")
+        self.assertEqual((self.git("count-objects", "-v"), self.git("ls-files", "--stage")), before)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_failed_run_keeps_its_files(self):
+        result, review = self.review("Path('partial.txt').write_text('x')\nsys.exit(3)\n")
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual(review["status"], "failed")
+        self.assertEqual(review["run_files"]["files"], ["run-files/partial.txt"])
+
+    def test_run_that_changes_nothing(self):
+        _, review = self.review("pass")
+        self.assertEqual(review["run_files"], {"status": "captured", "files": [], "patch": None,
+                                               "ignored": [], "not_preserved": []})
+        self.assertFalse((self.evidence / "run-files").exists())
+
+    def test_ignored_files_are_named_but_not_copied(self):
+        _, review = self.review("Path('build').mkdir()\nPath('build/big.o').write_text('x')\n")
+        self.assertEqual(review["run_files"]["ignored"], ["build/"])
+        self.assertEqual(review["run_files"]["files"], [])
+
+    def test_symlink_is_kept_as_a_link_without_reading_its_target(self):
+        secret = self.repo.parent / "outside.txt"
+        secret.write_text("private\n")
+        self.review(f"os.symlink({str(secret)!r}, 'link.txt')\n")
+        saved = self.evidence / "run-files/link.txt"
+        self.assertTrue(saved.is_symlink())
+        self.assertEqual(os.readlink(saved), str(secret))
+
+    def test_nested_repository_is_reported_as_not_preserved(self):
+        _, review = self.review("subprocess.run(['git', 'clone', '-q', '.', 'base-copy'], check=True)\n")
+        self.assertEqual(review["run_files"]["status"], "incomplete")
+        self.assertEqual([x["path"] for x in review["run_files"]["not_preserved"]], ["base-copy/"])
+
+    def test_one_copy_failure_is_separate_from_the_review_result(self):
+        result, review = self.review(
+            "Path('good.txt').write_text('x')\nPath('locked.txt').write_text('x')\nos.chmod('locked.txt', 0)\n")
+        self.assertEqual((result.returncode, review["status"]), (0, "completed"))
+        self.assertEqual(review["run_files"]["status"], "incomplete")
+        self.assertEqual(review["run_files"]["files"], ["run-files/good.txt"])
+        self.assertEqual([x["path"] for x in review["run_files"]["not_preserved"]], ["locked.txt"])
+
+    def test_broken_checkout_is_reported_not_raised(self):
+        _, review = self.review("import shutil\nshutil.rmtree('.git')\n", include_uncommitted=True)
+        self.assertEqual(review["status"], "completed")
+        self.assertEqual(review["run_files"]["status"], "incomplete")
+        self.assertTrue(review["run_files"]["not_preserved"])
+
+    def test_requested_artifact_is_not_saved_twice(self):
+        _, review = self.review("Path('asked.txt').write_text('x')\nPath('extra.txt').write_text('x')\n",
+                                artifacts=[Path("asked.txt")])
+        self.assertEqual(review["artifacts"], ["asked.txt"])
+        self.assertEqual(review["run_files"]["files"], ["run-files/extra.txt"])
+
+    def test_files_are_saved_even_if_session_capture_fails(self):
+        with patch("runner.archive_codex_sessions", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.review("Path('new.txt').write_text('x')\n", capture_codex_sessions=True)
+        self.assertTrue((self.evidence / "run-files/new.txt").exists())
+
+    def test_redirected_worktree_does_not_read_outside_the_checkout(self):
+        outside = self.repo.parent / "outside"
+        outside.mkdir()
+        (outside / "private.txt").write_text("private\n")
+        _, review = self.review(
+            f"subprocess.run(['git', 'config', 'core.worktree', {str(outside)!r}], check=True)\n"
+            "Path('mine.txt').write_text('x')\n", include_uncommitted=True)
+        self.assertEqual(review["run_files"]["files"], ["run-files/mine.txt"])
+        self.assertIsNone(review["run_files"]["patch"])
+
+    def test_requested_artifact_wins_a_name_collision_and_the_record_survives(self):
+        _, review = self.review(
+            "Path('run-files.patch').write_text('requested')\nPath('kept.txt').write_text('after')\n"
+            "Path('run-files').mkdir()\nPath('run-files/a.txt').write_text('requested')\n"
+            "Path('a.txt').write_text('other')\n",
+            artifacts=[Path("run-files.patch"), Path("run-files/a.txt")])
+        self.assertEqual((self.evidence / "run-files.patch").read_text(), "requested")
+        self.assertEqual((self.evidence / "run-files/a.txt").read_text(), "requested")
+        self.assertEqual(review["artifacts"], ["run-files.patch", "run-files/a.txt"])
+        self.assertEqual(review["run_files"]["status"], "incomplete")
+        self.assertEqual([x["path"] for x in review["run_files"]["not_preserved"]],
+                         ["a.txt", "run-files.patch"])
+
+    def test_requested_dangling_link_is_still_kept(self):
+        _, review = self.review("os.symlink('missing-target', 'link.txt')\n", artifacts=[Path("link.txt")])
+        self.assertEqual(review["missing_artifacts"], ["link.txt"])
+        self.assertEqual(review["run_files"]["files"], ["run-files/link.txt"])
+
+    def test_invalid_requested_artifact_does_not_lose_other_files(self):
+        with self.assertRaises(ValueError):
+            self.review("Path('folder').mkdir()\nPath('folder/new.txt').write_text('x')\n",
+                        artifacts=[Path("folder")])
+        self.assertTrue((self.evidence / "run-files/folder/new.txt").exists())
+
+    def test_changed_submodule_is_reported_and_unchanged_one_is_not(self):
+        library = self.repo.parent / "library"
+        library.mkdir()
+        self.git("init", "-q", cwd=library)
+        (library / "lib.txt").write_text("lib\n")
+        self.git("add", ".", cwd=library)
+        self.git("-c", "user.name=T", "-c", "user.email=t@example.invalid",
+                 "commit", "-qm", "lib", cwd=library)
+        allow = ("-c", "protocol.file.allow=always")
+        self.git(*allow, "submodule", "add", "-q", str(library), "sub")
+        self.git("commit", "-qm", "Add submodule")
+        fetch = ("subprocess.run(['git', '-c', 'protocol.file.allow=always', 'submodule', "
+                 "'update', '--init', '-q'], check=True)\n")
+        cases = (("", []), ("Path('sub/new.txt').write_text('x')\n", ["sub"]),
+                 ("Path('sub/lib.txt').write_text('x')\n", ["sub"]))
+        for number, (change, expected) in enumerate(cases):
+            with self.subTest(change=change):
+                self.evidence = self.evidence.with_name(f"evidence-{number}")
+                _, review = self.review(fetch + change, include_uncommitted=True)
+                self.assertEqual([x["path"] for x in review["run_files"]["not_preserved"]], expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

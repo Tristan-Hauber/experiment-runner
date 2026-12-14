@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from codex_evidence import archive_codex_sessions
+from run_files import save_run_files
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_DIR = ROOT / "configs"
@@ -202,7 +203,8 @@ def write_review_record(
     commit: str,
     artifacts: list[Path],
     missing_artifacts: list[Path] | None = None,
-    status: str = "prepared"
+    status: str = "prepared",
+    run_files: dict | None = None,
 ) -> Path:
     evidence_dir.mkdir(parents=True, exist_ok=True)
     record = {
@@ -218,6 +220,8 @@ def write_review_record(
             for path in (missing_artifacts or [])
         ]
     }
+    if run_files is not None:
+        record["run_files"] = run_files
     destination = evidence_dir / "review.json"
     with destination.open("x", encoding="utf-8") as file:
         json.dump(record, file, indent=2)
@@ -340,18 +344,25 @@ def execute_review(
             raise
 
         save_command_result(result, evidence_dir)
-        if capture_codex_sessions and config["adapter"] == "codex":
-            archive_codex_sessions(result.stderr, evidence_dir, started_at)
         artifacts = []
         missing_artifacts = []
-        for path in artifact_paths:
-            if not (scratch / path).exists():
-                missing_artifacts.append(path)
-                continue
-            saved = preserve_artifact(
-                scratch, path, evidence_dir
+        try:
+            for path in artifact_paths:
+                if not (scratch / path).exists():
+                    missing_artifacts.append(path)
+                    continue
+                saved = preserve_artifact(
+                    scratch, path, evidence_dir
+                )
+                artifacts.append(saved)
+        finally:
+            # Even if a requested artifact is invalid, keep the rest before cleanup.
+            run_files = save_run_files(
+                scratch, reviewed_commit, evidence_dir,
+                already_saved=[path.relative_to(evidence_dir) for path in artifacts],
             )
-            artifacts.append(saved)
+        if capture_codex_sessions and config["adapter"] == "codex":
+            archive_codex_sessions(result.stderr, evidence_dir, started_at)
 
         if result.returncode != 0:
             status = "failed"
@@ -366,7 +377,8 @@ def execute_review(
             reviewed_commit,
             artifacts,
             missing_artifacts=missing_artifacts,
-            status=status
+            status=status,
+            run_files=run_files,
         )
 
     return result
@@ -435,6 +447,15 @@ def main():
 
     print(result.stdout)
     print(f"\nEvidence: {evidence_dir}")
+    run_files = json.loads((evidence_dir / "review.json").read_text(encoding="utf-8"))["run_files"]
+    if run_files["files"] or run_files["patch"]:
+        print(f"Files kept from the checkout: {len(run_files['files'])} new"
+              f"{', plus a patch of edits' if run_files['patch'] else ''}")
+    if run_files["ignored"]:
+        print(f"Git-ignored, so not kept: {len(run_files['ignored'])} (listed in review.json)")
+    for item in run_files["not_preserved"]:
+        print(f"Not kept from the checkout: {item['path'] or 'unknown files'}: {item['reason']}",
+              file=sys.stderr)
     if args.capture_codex_sessions:
         archive = json.loads((evidence_dir / "codex-sessions" / "manifest.json").read_text())
         print(f"Codex session archive: {archive['status']} "
