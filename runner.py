@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from codex_evidence import archive_codex_sessions
-from run_files import save_run_files
+from run_files import check_cited_files, save_run_files
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_DIR = ROOT / "configs"
@@ -361,6 +361,10 @@ def execute_review(
                 scratch, reviewed_commit, evidence_dir,
                 already_saved=[path.relative_to(evidence_dir) for path in artifacts],
             )
+        run_files = check_cited_files(
+            result.stdout, scratch, reviewed_commit, run_files,
+            artifacts=[path.relative_to(evidence_dir) for path in artifacts],
+        )
         if capture_codex_sessions and config["adapter"] == "codex":
             archive_codex_sessions(result.stderr, evidence_dir, started_at)
 
@@ -452,7 +456,11 @@ def main():
         print(f"Files kept from the checkout: {len(run_files['files'])} new"
               f"{', plus a patch of edits' if run_files['patch'] else ''}")
     if run_files["ignored"]:
-        print(f"Git-ignored, so not kept: {len(run_files['ignored'])} (listed in review.json)")
+        print(f"Git-ignored files the run created: {len(run_files['ignored'])} "
+              "(listed in review.json; any not kept are below)")
+    if run_files["cited_outside_checkout"]:
+        print(f"Cited files outside the checkout, not checked: "
+              f"{len(run_files['cited_outside_checkout'])} (listed in review.json)")
     for item in run_files["not_preserved"]:
         print(f"Not kept from the checkout: {item['path'] or 'unknown files'}: {item['reason']}",
               file=sys.stderr)
