@@ -361,10 +361,15 @@ def execute_review(
                 scratch, reviewed_commit, evidence_dir,
                 already_saved=[path.relative_to(evidence_dir) for path in artifacts],
             )
-        run_files = check_cited_files(
-            result.stdout, scratch, reviewed_commit, run_files,
-            artifacts=[path.relative_to(evidence_dir) for path in artifacts],
-        )
+        try:
+            run_files = check_cited_files(
+                result.stdout, scratch, reviewed_commit, run_files,
+                artifacts=[path.relative_to(evidence_dir) for path in artifacts],
+            )
+        except Exception as error:  # A faulty check must not cost the review its record.
+            run_files = {**run_files, "status": "incomplete", "cited": [], "cited_outside_checkout": [],
+                         "not_preserved": [*run_files["not_preserved"],
+                                           {"path": None, "reason": f"Cited files not checked: {error!r}"}]}
         if capture_codex_sessions and config["adapter"] == "codex":
             archive_codex_sessions(result.stderr, evidence_dir, started_at)
 

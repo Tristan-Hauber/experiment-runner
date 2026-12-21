@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 IGNORED_FILE_LIMIT = 10 * 1024 * 1024
 IGNORED_TOTAL_LIMIT = 100 * 1024 * 1024
@@ -64,17 +64,28 @@ def save_run_files(
 
             git("read-tree", start_commit)
 
-            def copy(name: str) -> None:
+            root = scratch.resolve()
+
+            def copy(name: str, size: int | None = None) -> None:
                 if name.endswith("/"):
                     problem(name, "Nested Git repository; its files were not copied")
                     return
-                destination = evidence_dir / "run-files" / name
+                source, destination = scratch / name, evidence_dir / "run-files" / name
                 if destination.exists() or destination.is_symlink():
                     problem(name, f"Evidence already exists: {destination}")
                     return
                 try:
+                    # A process the run left behind could swap a folder for a link
+                    # to somewhere else; never copy from outside the checkout.
+                    if not source.parent.resolve().is_relative_to(root):
+                        problem(name, "Its folder leads outside the checkout; not copied")
+                        return
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(scratch / name, destination, follow_symlinks=False)
+                    shutil.copy2(source, destination, follow_symlinks=False)
+                    if size is not None and os.lstat(destination).st_size != size:
+                        destination.unlink()
+                        problem(name, "Changed while it was being kept; not copied")
+                        return
                     files.append(str(destination.relative_to(evidence_dir)))
                 except OSError as error:
                     problem(name, error)
@@ -102,7 +113,7 @@ def save_run_files(
                                   "for ignored files was reached")
                 else:
                     budget -= sizes[name]
-                    copy(name)
+                    copy(name, sizes[name])
 
             try:
                 patch = git("diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color",
@@ -136,10 +147,30 @@ def save_run_files(
     }
 
 
-# A Markdown link target, optionally in angle brackets: [text](target).
-LINK = re.compile(r"\]\(\s*(?:<([^>]*)>|([^)\s]+))")
-# A line or column suffix that editors add: file.py:12, file.py:12:3, file.py#L12-L14.
-LOCATION = re.compile(r"(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$")
+# Code is quoted text, not a citation.
+CODE = re.compile(r"^(```|~~~).*?^\1[^\n]*$|`[^`\n]*`", re.MULTILINE | re.DOTALL)
+# Inline links, [text](target), allowing one level of brackets in the target, and
+# reference definitions, [label]: target. Either target may sit in angle brackets.
+LINKS = re.compile(r"\]\(\s*(?:<([^>\n]*)>|((?:[^()\s]|\([^()\s]*\))+))"
+                   r"|^ {0,3}\[[^\]\n]+\]:[ \t]*(?:<([^>\n]*)>|(\S+))", re.MULTILINE)
+# A line or column suffix that editors add: file.py:12 or file.py:12:3.
+LOCATION = re.compile(r":\d+(?::\d+)?$")
+
+
+def link_targets(message: str) -> list[str]:
+    """Paths the message links to, without web links, fragments or line numbers."""
+    targets = []
+    for match in LINKS.finditer(CODE.sub("", message)):
+        target = next((group for group in match.groups() if group is not None), "")
+        if target.lower().startswith("file://"):
+            target = urlparse(target).path
+        # Web and mail links; "file.py:12" is a path with a line number, not a scheme.
+        elif re.match(r"[a-z][a-z0-9+.-]*://|mailto:", target, re.IGNORECASE):
+            continue
+        target = LOCATION.sub("", unquote(target.split("#", 1)[0]))
+        if target:
+            targets.append(target)
+    return targets
 
 
 def check_cited_files(message: str, scratch: Path, start_commit: str, run_files: dict,
@@ -154,12 +185,8 @@ def check_cited_files(message: str, scratch: Path, start_commit: str, run_files:
     # The checkout may be reached through a symlink (/var is /private/var on macOS).
     roots = [Path(os.path.abspath(scratch)), scratch.resolve()]
     cited, outside = [], []
-    for match in LINK.finditer(message):
-        target = unquote(match.group(1) or match.group(2))
-        # Web and mail links; "file.py:12" is a path with a line number, not a scheme.
-        if re.match(r"[a-z][a-z0-9+.-]*://|mailto:", target, re.IGNORECASE) or target.startswith("#"):
-            continue
-        path = Path(LOCATION.sub("", target))
+    for target in link_targets(message):
+        path = Path(target)
         # Normalise without following links, so a cited link inside the checkout counts.
         candidate = Path(os.path.normpath(path if path.is_absolute() else roots[0] / path))
         for root in roots:
@@ -191,7 +218,18 @@ def check_cited_files(message: str, scratch: Path, start_commit: str, run_files:
                 | {Path(path).as_posix() for path in artifacts or []})
         named = {item["path"] for item in not_preserved}
         for name in cited:
-            if name in tracked or name in kept or name in named:
+            if name in named:
+                continue
+            if name in kept and os.path.islink(scratch / name):
+                # A kept link shows only where it pointed; its target must be kept too.
+                target = (scratch / name).resolve()
+                inside = target.is_relative_to(roots[1]) and target.exists()
+                relative = target.relative_to(roots[1]).as_posix() if inside else None
+                if relative not in tracked and relative not in kept:
+                    not_preserved.append({"path": name, "reason": "Cited in the final message, "
+                                          "but it is a link whose target was not kept"})
+                continue
+            if name in tracked or name in kept:
                 continue
             exists = os.path.lexists(scratch / name)
             not_preserved.append({"path": name, "reason": "Cited in the final message but "

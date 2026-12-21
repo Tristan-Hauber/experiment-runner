@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import run_files
 from runner import execute_review
 
 
@@ -104,21 +105,60 @@ class RunFilesTests(unittest.TestCase):
         with patch("run_files.IGNORED_FILE_LIMIT", 10), patch("run_files.IGNORED_TOTAL_LIMIT", 12):
             _, review = self.review(
                 "Path('build').mkdir()\n"
-                "Path('build/huge.o').write_text('x' * 11)\n"     # over the per-file limit
-                "Path('build/a.txt').write_text('x' * 5)\n"       # kept: smallest first
-                "Path('build/b.txt').write_text('x' * 6)\n"       # kept: 11 of 12 bytes
-                "Path('build/c.txt').write_text('x' * 7)\n")      # over what is left
-        run_files = review["run_files"]
-        self.assertEqual(sorted(run_files["files"]), ["run-files/build/a.txt", "run-files/build/b.txt"])
-        self.assertEqual(run_files["status"], "incomplete")
-        self.assertEqual(sorted(x["path"] for x in run_files["not_preserved"]),
-                         ["build/c.txt", "build/huge.o"])
+                "Path('build/a-huge.o').write_text('x' * 11)\n"   # over the per-file limit
+                "Path('build/b.txt').write_text('x' * 7)\n"       # over what is left
+                "Path('build/c.txt').write_text('x' * 6)\n"       # kept: 11 of 12 bytes
+                "Path('build/d.txt').write_text('x' * 5)\n")      # kept: smallest first
+        record = review["run_files"]
+        self.assertEqual(sorted(record["files"]), ["run-files/build/c.txt", "run-files/build/d.txt"])
+        self.assertEqual(record["status"], "incomplete")
+        self.assertEqual(sorted(x["path"] for x in record["not_preserved"]),
+                         ["build/a-huge.o", "build/b.txt"])
+
+    def test_folder_swapped_for_an_outside_link_is_not_copied(self):
+        # A process the run left behind replaces a folder after the files were listed.
+        outside = self.repo.parent / "outside"
+        outside.mkdir()
+        (outside / "result.txt").write_text("pp")  # the same size, so only the path gives it away
+        (self.repo / "build").mkdir()
+        (self.repo / "build/a.txt").write_text("x")
+        (self.repo / "build/later").mkdir()
+        (self.repo / "build/later/result.txt").write_text("yy")
+        copy = run_files.shutil.copy2
+
+        def swap_then_copy(source, destination, **options):
+            if Path(source).name == "a.txt":
+                import shutil
+                shutil.rmtree(self.repo / "build/later")
+                os.symlink(outside, self.repo / "build/later")
+            return copy(source, destination, **options)
+
+        with patch("run_files.shutil.copy2", side_effect=swap_then_copy):
+            record = run_files.save_run_files(self.repo, self.git("rev-parse", "HEAD").strip(),
+                                              self.evidence)
+        self.assertFalse((self.evidence / "run-files/build/later/result.txt").exists())
+        self.assertEqual([x["path"] for x in record["not_preserved"]], ["build/later/result.txt"])
 
     def test_nested_repository_in_an_ignored_folder_is_reported(self):
         _, review = self.review("Path('build').mkdir()\n"
                                 "subprocess.run(['git', 'clone', '-q', '.', 'build/copy'], check=True)\n")
         self.assertEqual(review["run_files"]["status"], "incomplete")
         self.assertEqual([x["path"] for x in review["run_files"]["not_preserved"]], ["build/copy/"])
+
+    def test_ignored_file_that_grows_after_sizing_is_not_kept(self):
+        (self.repo / "build").mkdir()
+        (self.repo / "build/log.txt").write_text("x")
+        copy = run_files.shutil.copy2
+
+        def grow_then_copy(source, destination, **options):
+            Path(source).write_text("x" * 100)
+            return copy(source, destination, **options)
+
+        with patch("run_files.shutil.copy2", side_effect=grow_then_copy):
+            record = run_files.save_run_files(self.repo, self.git("rev-parse", "HEAD").strip(),
+                                              self.evidence)
+        self.assertFalse((self.evidence / "run-files/build/log.txt").exists())
+        self.assertEqual([x["path"] for x in record["not_preserved"]], ["build/log.txt"])
 
     def test_cited_files_must_be_in_the_evidence(self):
         cases = (
@@ -129,15 +169,29 @@ class RunFilesTests(unittest.TestCase):
              ["gone.txt", "never.py"]),
             ("[abs](<{checkout}/re port.txt:12>) [outside](/etc/hosts)",
              "", ["re port.txt"]),
+            # Links inside code are quoted text; empty links and section anchors are not files.
+            ("`[c](code.txt)`\n```\n[f](fenced.txt)\n```\n[e](<>) [s](kept.txt#usage) [p](report(1).txt)",
+             "Path('report(1).txt').write_text('x')\n", []),
+            ("[u](file://{checkout}/via-url.txt) [r][ref]\n\n[ref]: by-reference.txt",
+             "", ["via-url.txt", "by-reference.txt"]),
+            ("[d](dangling) [o](outward) [i](inward)",
+             f"os.symlink('missing', 'dangling')\nos.symlink('/etc/hosts', 'outward')\n"
+             "os.symlink('kept.txt', 'inward')\n", ["dangling", "outward"]),
         )
         for number, (message, script, missing) in enumerate(cases):
             with self.subTest(message=message):
                 self.evidence = self.evidence.with_name(f"evidence-{number}")
                 _, review = self.review(script + f"print({message!r}.replace('{{checkout}}', os.getcwd()))\n")
-                run_files = review["run_files"]
-                self.assertEqual([x["path"] for x in run_files["not_preserved"]], missing)
-                self.assertEqual(run_files["status"], "incomplete" if missing else "captured")
-                self.assertEqual(run_files["cited_outside_checkout"], ["/etc/hosts"] if number == 2 else [])
+                record = review["run_files"]
+                self.assertEqual([x["path"] for x in record["not_preserved"]], missing)
+                self.assertEqual(record["status"], "incomplete" if missing else "captured")
+                self.assertEqual(record["cited_outside_checkout"], ["/etc/hosts"] if number == 2 else [])
+
+    def test_a_failing_cited_check_keeps_the_record(self):
+        with patch("runner.check_cited_files", side_effect=TypeError("bad link")):
+            _, review = self.review("Path('new.txt').write_text('x')\n")
+        self.assertEqual(review["run_files"]["files"], ["run-files/new.txt"])
+        self.assertEqual(review["run_files"]["status"], "incomplete")
 
     def test_cited_requested_artifact_counts_as_kept(self):
         _, review = self.review("Path('asked.txt').write_text('x')\nprint('[a](asked.txt)')\n",
