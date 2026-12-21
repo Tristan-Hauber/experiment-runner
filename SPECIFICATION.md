@@ -1,7 +1,7 @@
 # Experiment Runner — Living Specification
 
-**Specification revision:** 0.8  
-**Last updated:** 2026-12-14  
+**Specification revision:** 0.9  
+**Last updated:** 2026-12-21  
 **Review status:** Sections 1–12 confirmed (including all subdivisions). Foundational specification review complete.  
 **Document status:** Living project-design specification; not a software release or final v1.0 acceptance contract.
 
@@ -618,7 +618,7 @@ Sequential completion and acceptance of each change before starting another is t
 
 ### 12.4 Immediate handoff
 
-Stop exhaustive upfront theoretical review and resume progressive design alongside implementation. The first repo-aware assignment is an implementation audit, not a rewrite. Inspect the actual repository, identify supported functionality, verify which earlier operational problems still exist, identify material conflicts with confirmed requirements and propose the smallest useful next increment. Unimplemented future capabilities are not inherently current defects. Present consequential choices and obtain owner approval for the proposed increment before implementation.
+Stop exhaustive upfront theoretical review and resume progressive design alongside implementation. The first repo-aware assignment is an implementation audit, not a rewrite. Inspect the actual repository, identify supported functionality, verify which earlier operational problems still exist, identify material conflicts with confirmed requirements and propose the smallest useful next increment. Unimplemented future capabilities are not inherently current defects. Present consequential choices and obtain owner approval for the proposed increment before implementation. Each proposed increment also states what it does not cover: known gaps in the problem it addresses, and any case in which its records or output could appear more complete than they are. The owner then approves those limits along with the change.
 
 ---
 
@@ -675,3 +675,4 @@ The foundational specification review is complete. Actual development status rem
 | 0.6 | 2026-12-14 | Confirmed Section 1.7: standalone or integrated experimentation engine, caller-owned evidence, and separation of caller, runner and experimental subject. Earlier confirmed requirements preserved. |
 | 0.7 | 2026-12-14 | Confirmed Batch B (9–11): CLI-first, caller-owned promotion, recursive configuration development, standalone operational execution, and caller-governed autonomous experimentation. Earlier confirmed requirements preserved. |
 | 0.8 | 2026-12-14 | Confirmed Batch C (12): five v1.0 capabilities, flexible roadmap with fixed current-version scope, operational acceptance without a compulsory per-change blocking gate, and audit-first handoff. Updated earlier development conventions to remove the superseded strict sequential gate. Sections 1–11 otherwise preserved. |
+| 0.9 | 2026-12-21 | Section 12.4: each proposed increment states what it does not cover, including cases where its records could appear more complete than they are. |
