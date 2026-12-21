@@ -2,13 +2,14 @@ import json
 import os
 import subprocess
 import sys
+import io
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import run_files
-from runner import execute_review
+from runner import execute_review, report_run_files
 
 
 class RunFilesTests(unittest.TestCase):
@@ -114,6 +115,21 @@ class RunFilesTests(unittest.TestCase):
         self.assertEqual(record["status"], "incomplete")
         self.assertEqual(sorted(x["path"] for x in record["not_preserved"]),
                          ["build/a-huge.o", "build/b.txt"])
+
+    def test_terminal_summary_says_what_the_record_says(self):
+        # Evidence c009948: the terminal said ignored files were "not kept" while the record said "captured".
+        for limit, status, lost in ((100, "captured", []), (10, "incomplete", ["build/big.txt"])):
+            with self.subTest(status=status):
+                self.evidence = self.evidence.with_name(f"evidence-{status}")
+                with patch("run_files.IGNORED_FILE_LIMIT", limit):
+                    _, review = self.review("Path('build').mkdir()\n"
+                                            "Path('build/big.txt').write_text('x' * 11)\n"
+                                            "Path('build/small.txt').write_text('x')\n")
+                out, err = io.StringIO(), io.StringIO()
+                report_run_files(review["run_files"], out, err)
+                self.assertEqual(review["run_files"]["status"], status)
+                self.assertIn(f"Run files: {status}\n", out.getvalue())
+                self.assertEqual([line.split(": ")[1] for line in err.getvalue().splitlines()], lost)
 
     def test_folder_swapped_for_an_outside_link_is_not_copied(self):
         # A process the run left behind replaces a folder after the files were listed.

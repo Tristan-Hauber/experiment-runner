@@ -392,6 +392,23 @@ def execute_review(
 
     return result
 
+def report_run_files(run_files, out=sys.stdout, err=sys.stderr):
+    """Print the run-files summary; it must say no more and no less than the record."""
+    if run_files["files"] or run_files["patch"]:
+        print(f"Files kept from the checkout: {len(run_files['files'])} new"
+              f"{', plus a patch of edits' if run_files['patch'] else ''}", file=out)
+    if run_files["ignored"]:
+        print(f"Git-ignored files the run created: {len(run_files['ignored'])} "
+              "(listed in review.json; any not kept are below)", file=out)
+    if run_files["cited_outside_checkout"]:
+        print(f"Cited files outside the checkout, not checked: "
+              f"{len(run_files['cited_outside_checkout'])} (listed in review.json)", file=out)
+    print(f"Run files: {run_files['status']}", file=out)
+    for item in run_files["not_preserved"]:
+        print(f"Not kept from the checkout: {item['path'] or 'unknown files'}: {item['reason']}",
+              file=err)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
@@ -456,19 +473,7 @@ def main():
 
     print(result.stdout)
     print(f"\nEvidence: {evidence_dir}")
-    run_files = json.loads((evidence_dir / "review.json").read_text(encoding="utf-8"))["run_files"]
-    if run_files["files"] or run_files["patch"]:
-        print(f"Files kept from the checkout: {len(run_files['files'])} new"
-              f"{', plus a patch of edits' if run_files['patch'] else ''}")
-    if run_files["ignored"]:
-        print(f"Git-ignored files the run created: {len(run_files['ignored'])} "
-              "(listed in review.json; any not kept are below)")
-    if run_files["cited_outside_checkout"]:
-        print(f"Cited files outside the checkout, not checked: "
-              f"{len(run_files['cited_outside_checkout'])} (listed in review.json)")
-    for item in run_files["not_preserved"]:
-        print(f"Not kept from the checkout: {item['path'] or 'unknown files'}: {item['reason']}",
-              file=sys.stderr)
+    report_run_files(json.loads((evidence_dir / "review.json").read_text(encoding="utf-8"))["run_files"])
     if args.capture_codex_sessions:
         archive = json.loads((evidence_dir / "codex-sessions" / "manifest.json").read_text())
         print(f"Codex session archive: {archive['status']} "
