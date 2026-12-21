@@ -87,7 +87,8 @@ class RunFilesTests(unittest.TestCase):
     def test_run_that_changes_nothing(self):
         _, review = self.review("pass")
         self.assertEqual(review["run_files"], {"status": "captured", "files": [], "patch": None,
-                                               "ignored": [], "not_preserved": [], "cited": [],
+                                               "ignored": [], "skipped_caches": [], "not_preserved": [],
+                                               "cited": [],
                                                "cited_outside_checkout": []})
         self.assertFalse((self.evidence / "run-files").exists())
 
@@ -130,6 +131,57 @@ class RunFilesTests(unittest.TestCase):
                 self.assertEqual(review["run_files"]["status"], status)
                 self.assertIn(f"Run files: {status}\n", out.getvalue())
                 self.assertEqual([line.split(": ")[1] for line in err.getvalue().splitlines()], lost)
+
+    def test_marked_cache_folders_are_summarised_not_copied(self):
+        # Evidence a93ae2ff, 5bcf0a8d: SwiftPM's .build filled the 100 MB budget and the run
+        # was "incomplete", though the only useful file, a cited reproduction test, was kept.
+        tag = run_files.CACHEDIR_SIGNATURE.decode()
+        with patch("run_files.IGNORED_TOTAL_LIMIT", 100):
+            _, review = self.review(
+                "for folder in ('build/pkg/.build/out/deep', 'build/fake'):\n"
+                "    Path(folder).mkdir(parents=True)\n"
+                f"Path('build/pkg/.build/CACHEDIR.TAG').write_text('{tag}\\n# by SwiftPM\\n')\n"
+                f"Path('build/pkg/.build/out/deep/CACHEDIR.TAG').write_text('{tag}')\n"
+                "Path('build/pkg/.build/out/deep/module.pcm').write_text('x' * 30)\n"
+                "Path('build/fake/CACHEDIR.TAG').write_text('Signature: not a cache')\n"
+                "Path('build/repro.txt').write_text('fails')\n"
+                "print('[r](build/repro.txt) [c](build/pkg/.build/out/deep/module.pcm)')\n")
+        record = review["run_files"]
+        size = len(tag) + len("\n# by SwiftPM\n") + len(tag) + 30
+        self.assertEqual(record["skipped_caches"], [{"path": "build/pkg/.build/", "files": 3, "bytes": size}])
+        # A tag without the signature marks nothing, and cache files are not listed one by one.
+        self.assertEqual(sorted(record["ignored"]), ["build/fake/CACHEDIR.TAG", "build/repro.txt"])
+        self.assertEqual(sorted(record["files"]), ["run-files/build/fake/CACHEDIR.TAG", "run-files/build/repro.txt"])
+        self.assertFalse((self.evidence / "run-files/build/pkg").exists())
+        # A cited file inside a skipped cache is still a loss.
+        self.assertEqual(record["not_preserved"], [{
+            "path": "build/pkg/.build/out/deep/module.pcm",
+            "reason": "Cited in the final message but inside the skipped cache folder build/pkg/.build/"}])
+        self.assertEqual(record["status"], "incomplete")
+        out = io.StringIO()
+        report_run_files(record, out, io.StringIO())
+        self.assertIn("Cache folder not kept (marked with CACHEDIR.TAG): build/pkg/.build/ (3 files", out.getvalue())
+
+    def test_a_skipped_cache_alone_leaves_the_run_captured(self):
+        tag = run_files.CACHEDIR_SIGNATURE.decode()
+        with patch("run_files.IGNORED_TOTAL_LIMIT", 10):
+            _, review = self.review("Path('build/.build').mkdir(parents=True)\n"
+                                    f"Path('build/.build/CACHEDIR.TAG').write_text('{tag}')\n"
+                                    "Path('build/.build/big.o').write_text('x' * 50)\n"
+                                    "Path('build/repro.txt').write_text('fails')\n"
+                                    "print('[r](build/repro.txt)')\n")
+        self.assertEqual(review["run_files"]["files"], ["run-files/build/repro.txt"])
+        self.assertEqual(review["run_files"]["status"], "captured")
+
+    def test_a_cache_tag_that_links_elsewhere_marks_nothing(self):
+        # Opening the tag must not follow a link, even to a valid tag outside the checkout.
+        outside = self.evidence.with_name("outside-tag")
+        outside.write_text(run_files.CACHEDIR_SIGNATURE.decode())
+        _, review = self.review("Path('build').mkdir()\n"
+                                f"os.symlink({str(outside)!r}, 'build/CACHEDIR.TAG')\n"
+                                "Path('build/result.txt').write_text('x')\n")
+        self.assertEqual(review["run_files"]["skipped_caches"], [])
+        self.assertIn("run-files/build/result.txt", review["run_files"]["files"])
 
     def test_folder_swapped_for_an_outside_link_is_not_copied(self):
         # A process the run left behind replaces a folder after the files were listed.

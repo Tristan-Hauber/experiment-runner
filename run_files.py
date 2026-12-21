@@ -3,7 +3,9 @@
 New files are copied, and edits and deletions are saved as a patch, both
 relative to the commit the run started from. Files that Git ignores are copied
 too, smallest first, within a size limit, because they can be build products.
-Anything not kept is named file by file, so "captured" means nothing was lost.
+Folders marked as caches with a CACHEDIR.TAG are skipped and summarised, since
+their contents can be rebuilt. Anything else not kept is named file by file, so
+"captured" means nothing outside a marked cache was lost.
 """
 
 import os
@@ -16,6 +18,23 @@ from urllib.parse import unquote, urlparse
 
 IGNORED_FILE_LIMIT = 10 * 1024 * 1024
 IGNORED_TOTAL_LIMIT = 100 * 1024 * 1024
+# The Cache Directory Tagging Specification: a file named CACHEDIR.TAG that
+# starts with this line marks its folder as a cache (SwiftPM writes one).
+CACHEDIR_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+
+
+def is_tagged_cache(folder: Path, root: Path) -> bool:
+    """Whether the folder, inside the checkout, holds a valid CACHEDIR.TAG."""
+    try:
+        if not folder.resolve().is_relative_to(root):
+            return False
+        descriptor = os.open(folder / "CACHEDIR.TAG", os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            return os.read(descriptor, len(CACHEDIR_SIGNATURE)) == CACHEDIR_SIGNATURE
+        finally:
+            os.close(descriptor)
+    except OSError:
+        return False
 
 
 def save_run_files(
@@ -33,7 +52,7 @@ def save_run_files(
     """
     ignored_file_limit = IGNORED_FILE_LIMIT if ignored_file_limit is None else ignored_file_limit
     ignored_total_limit = IGNORED_TOTAL_LIMIT if ignored_total_limit is None else ignored_total_limit
-    files, ignored, not_preserved = [], [], []
+    files, ignored, not_preserved, caches = [], [], [], {}
     patch_name = None
     skip = {os.fspath(path) for path in (already_saved or [])}
 
@@ -95,7 +114,27 @@ def save_run_files(
                     copy(name)
 
             # Without --directory, Git names each file inside an ignored folder.
-            ignored = [name for name in others("--ignored") if name not in skip]
+            # Files in a marked cache are counted, not listed or copied; the
+            # outermost marked folder holds them.
+            tagged = {}
+            for name in others("--ignored"):
+                if name in skip:
+                    continue
+                parts = name.rstrip("/").split("/")
+                for depth in range(1, len(parts)):
+                    folder = "/".join(parts[:depth]) + "/"
+                    if folder not in tagged:
+                        tagged[folder] = is_tagged_cache(scratch / folder, root)
+                    if tagged[folder]:
+                        cache = caches.setdefault(folder, {"path": folder, "files": 0, "bytes": 0})
+                        cache["files"] += 1
+                        try:
+                            cache["bytes"] += os.lstat(scratch / name).st_size
+                        except OSError:
+                            pass  # Only the summary's size is affected.
+                        break
+                else:
+                    ignored.append(name)
             sizes = {}
             for name in ignored:
                 try:
@@ -143,6 +182,7 @@ def save_run_files(
         "files": files,
         "patch": patch_name,
         "ignored": ignored,
+        "skipped_caches": list(caches.values()),
         "not_preserved": not_preserved,
     }
 
@@ -232,7 +272,10 @@ def check_cited_files(message: str, scratch: Path, start_commit: str, run_files:
             if name in tracked or name in kept:
                 continue
             exists = os.path.lexists(scratch / name)
+            cache = next((cache["path"] for cache in run_files.get("skipped_caches", [])
+                          if name.startswith(cache["path"])), None)
             not_preserved.append({"path": name, "reason": "Cited in the final message but "
-                                  + ("not kept" if exists else "not in the checkout")})
+                                  + (f"inside the skipped cache folder {cache}" if cache
+                                     else "not kept" if exists else "not in the checkout")})
     return {**run_files, "status": "incomplete" if not_preserved else "captured",
             "not_preserved": not_preserved}

@@ -400,6 +400,9 @@ def report_run_files(run_files, out=sys.stdout, err=sys.stderr):
     if run_files["ignored"]:
         print(f"Git-ignored files the run created: {len(run_files['ignored'])} "
               "(listed in review.json; any not kept are below)", file=out)
+    for cache in run_files.get("skipped_caches", []):
+        print(f"Cache folder not kept (marked with CACHEDIR.TAG): {cache['path']} "
+              f"({cache['files']} files, {cache['bytes'] / 1e6:.1f} MB)", file=out)
     if run_files["cited_outside_checkout"]:
         print(f"Cited files outside the checkout, not checked: "
               f"{len(run_files['cited_outside_checkout'])} (listed in review.json)", file=out)
