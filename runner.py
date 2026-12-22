@@ -266,6 +266,7 @@ def execute_review(
         include_uncommitted: bool = False,
         base: str | None = None,
         capture_codex_sessions: bool = False,
+        namespace_artifacts: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     config = load_config(config_name)
     prompt = "\n\n".join(
@@ -344,12 +345,13 @@ def execute_review(
             archive_codex_sessions(result.stderr, evidence_dir, started_at)
         artifacts = []
         missing_artifacts = []
+        artifact_dir = evidence_dir / "artifacts" if namespace_artifacts else evidence_dir
         for path in artifact_paths:
-            if not (scratch / path).exists():
+            if not (scratch / path).is_file():
                 missing_artifacts.append(path)
                 continue
             saved = preserve_artifact(
-                scratch, path, evidence_dir
+                scratch, path, artifact_dir
             )
             artifacts.append(saved)
 
@@ -378,6 +380,11 @@ def main():
     parser.add_argument("--base", required=True)
     parser.add_argument("--include-uncommitted", action="store_true")
     parser.add_argument("--capture-codex-sessions", action="store_true")
+    parser.add_argument(
+        "--artifact", action="append", type=Path, default=[], metavar="REPO_PATH",
+        help="Copy a named scratch file into the run's artifacts/ directory "
+             "before cleanup (repeatable; use repository-relative paths)",
+    )
 
     prompt_options = parser.add_mutually_exclusive_group()
 
@@ -385,6 +392,10 @@ def main():
     prompt_options.add_argument("--prompt-file", type=Path, help="File containing task-specific review context")
 
     args = parser.parse_args()
+    artifact_paths = list(dict.fromkeys(args.artifact))
+    for path in artifact_paths:
+        if not path.parts or path.is_absolute() or ".." in path.parts:
+            parser.error(f"--artifact requires a repository-relative file path: {path}")
 
     config = load_config(args.config)
 
@@ -426,7 +437,8 @@ def main():
         config_name=args.config,
         command=command,
         evidence_dir=evidence_dir,
-        artifact_paths=[],
+        artifact_paths=artifact_paths,
+        namespace_artifacts=True,
         review_request=review_request,
         include_uncommitted=args.include_uncommitted,
         base=comparison_base,
